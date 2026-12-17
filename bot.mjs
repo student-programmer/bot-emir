@@ -13,6 +13,8 @@ const buttons = {
   undo: '↩️ Отменить списание',
   delete: '🗑 Удалить клиента',
   clientLink: '🔗 Ссылка для клиента',
+  schedule: '✉️ Разовая рассылка',
+  scheduleContinue: '➡️ Выбрать дату отправки',
   compact: '🧹 Компактный режим',
   help: '❔ Инструкция',
   confirmDelete: 'Подтвердить удаление',
@@ -28,10 +30,9 @@ const panel = new Keyboard()
   .text(buttons.deduct).text(buttons.add).row()
   .text(buttons.list).text(buttons.balance).row()
   .text(buttons.topup).text(buttons.undo).row()
-  .text(buttons.delete);
-const ownerPanel = panel.clone().text(buttons.clientLink).row()
+  .text(buttons.delete).text(buttons.clientLink).row()
+  .text(buttons.schedule).row()
   .text(buttons.compact).text(buttons.help).resized().persistent();
-panel.row().text(buttons.compact).text(buttons.help).resized().persistent();
 const cancelKeyboard = new Keyboard().text(buttons.cancel).resized().persistent();
 const deleteKeyboard = new Keyboard().text(buttons.confirmDelete).text(buttons.cancel).resized().persistent();
 const subscriptionKeyboard = new Keyboard().text(buttons.subscription).row()
@@ -55,21 +56,88 @@ const clientActions = new Map([
   [buttons.balance, 'balance'],
   [buttons.topup, 'topup'],
   [buttons.delete, 'delete'],
+  [buttons.clientLink, 'clientlink'],
+  [buttons.schedule, 'schedule'],
 ]);
 const pageSize = 8;
 const clientButton = (client) => `👤 ${client.name}`;
+const scheduleClientButton = (client, excluded) =>
+  `${excluded.includes(client.key) ? '❌' : '✅'} ${client.name}`;
 const sortClients = (clients) => [...clients].sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+const selectableClients = (clients, action) =>
+  action === 'schedule' ? clients.filter((client) => client.telegramId) : clients;
+const scheduleFormat = 'ДД.ММ.ГГГГ ЧЧ:ММ';
+const scheduleDate = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short',
+});
+const scheduleMonth = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'UTC', month: 'long', year: 'numeric',
+});
+const moscowOffset = 3 * 3_600_000;
+
+function currentScheduleMonth(now) {
+  const date = new Date(now + moscowOffset);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth());
+}
+
+function shiftScheduleMonth(month, direction) {
+  const date = new Date(month);
+  date.setUTCMonth(date.getUTCMonth() + direction);
+  return date.getTime();
+}
+
+function calendarDays(month, now) {
+  const count = (shiftScheduleMonth(month, 1) - month) / dayMs;
+  const today = new Date(now + moscowOffset).toISOString().slice(0, 10);
+  return Array.from({ length: count }, (_, index) => {
+    const iso = new Date(month + index * dayMs).toISOString().slice(0, 10);
+    return iso >= today ? iso.split('-').reverse().join('.') : null;
+  }).filter(Boolean);
+}
+
+function calendarKeyboard(month, now) {
+  const days = calendarDays(month, now);
+  const rows = [];
+  for (let index = 0; index < days.length; index += 4) {
+    rows.push(days.slice(index, index + 4).map((date) => date.slice(0, 2)));
+  }
+  rows.push(month > currentScheduleMonth(now) ? [buttons.previous, buttons.next] : [buttons.next]);
+  rows.push([buttons.cancel]);
+  return new Keyboard(rows).resized().persistent();
+}
+
+function calendarPrompt(month) {
+  return `Выберите день отправки · ${scheduleMonth.format(month)}. Можно также ввести дату и время по Москве в формате ${scheduleFormat}.`;
+}
+
+function scheduleSelectionPrompt(clients, excluded) {
+  const count = clients.filter((client) => !excluded.includes(client.key)).length;
+  return `Выбрано получателей: ${count} из ${clients.length}. Нажмите на имя, чтобы исключить клиента или вернуть его в список. Затем нажмите «Выбрать дату отправки».`;
+}
+
+function parseScheduleDate(input) {
+  const [, day, month, year, hour, minute] =
+    input.match(/^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}):(\d{2})$/u) ?? [];
+  if (!year) return NaN;
+  const timestamp = Date.parse(`${year}-${month}-${day}T${hour}:${minute}:00+03:00`);
+  if (!Number.isFinite(timestamp)) return NaN;
+  const expected = `${year}-${month}-${day}T${hour}:${minute}:00.000Z`;
+  return new Date(timestamp + moscowOffset).toISOString() === expected ? timestamp : NaN;
+}
 
 const trainerHelp = [
   'Учёт занятий',
   '',
   '➕ Добавить клиента — введите имя, фамилию и число занятий, например «Иван Петров 10».',
   '✅ Списать занятие — выберите клиента, чтобы списать одно занятие.',
-  '👥 Клиенты — покажет ваш список учеников и их остатки.',
-  '📋 Остаток — выберите клиента, чтобы посмотреть его абонемент.',
+  '👥 Клиенты — покажет ваш список учеников, остатки и сроки действия занятий.',
+  '📋 Остаток — выберите клиента, чтобы посмотреть остаток и сроки действия занятий.',
   '🔄 Пополнить — выберите клиента и введите число занятий, которое хотите добавить.',
+  'Занятия действуют 30 календарных дней с момента добавления. У каждого пополнения свой срок.',
   '↩️ Отменить списание — вернёт одно занятие по последнему списанию.',
   '🗑 Удалить клиента — выберите клиента и подтвердите удаление его записи и истории списаний.',
+  '🔗 Ссылка для клиента — выберите ученика и перешлите ему сообщение с кнопкой «Открыть мой абонемент». Приглашение одноразовое и действует 90 дней.',
+  '✉️ Разовая рассылка — все клиенты с привязанным Telegram выбраны сразу. Нажмите на имена, чтобы изменить список получателей, затем выберите дату и время по Москве и введите текст.',
   '🧹 Компактный режим — включает или выключает замену служебных ответов. Подтверждения и приглашения остаются в чате.',
   '',
   'В длинном списке используйте «Назад» и «Вперёд». Кнопка «Отмена» вернёт вас в меню. Команда /menu тоже открывает меню.',
@@ -79,7 +147,6 @@ const ownerHelp = [
   '',
   'Приглашения и доступ',
   '',
-  '🔗 Ссылка для клиента — выберите ученика и перешлите ему сообщение с кнопкой «Открыть мой абонемент». Приглашение одноразовое и действует 90 дней.',
   '/invite @username — пригласить тренера. Он нажимает «Старт» и ведёт свой список учеников.',
   '/trainers — посмотреть действующих тренеров и ожидающие приглашения.',
   '/revoke — отозвать доступ всех приглашённых тренеров и отменить ожидающие приглашения.',
@@ -87,33 +154,67 @@ const ownerHelp = [
 const clientHelp = [
   'Ваш абонемент',
   '',
-  '📋 Мой абонемент — покажет, сколько занятий у вас осталось.',
+  '📋 Мой абонемент — покажет, сколько занятий у вас осталось и до какого числа они действуют.',
+  'Занятия действуют 30 календарных дней с момента добавления.',
   '🔔 Включить напоминания — получать сообщение о тренировках каждый день в 10:00 по Москве.',
   '🔕 Выключить напоминания — остановить эти сообщения.',
 ].join('\n');
 
 const cleanName = (name) => name.normalize('NFKC').trim().replace(/\s+/gu, ' ');
 const nameKey = (name) => cleanName(name).toLocaleLowerCase('ru').replaceAll('ё', 'е');
-const balance = (client) => `${client.name} — осталось занятий: ${client.remaining}`;
+const dayMs = 86_400_000;
+const lessonDuration = 30 * dayMs;
+const lessonDate = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', year: 'numeric',
+});
+const visitKey = (visit) => visit.clientKey ?? visit;
+const availableLessons = (client, now) => (client.remaining ?? 0) +
+  (client.lessonBatches ?? []).reduce((total, batch) => total + (batch.expiresAt > now ? batch.count : 0), 0);
+const balance = (client, now) => `${client.name} — осталось занятий: ${availableLessons(client, now)}`;
+
+function subscriptionDetails(client, now) {
+  const lines = [balance(client, now)];
+  for (const { count, expiresAt } of client.lessonBatches ?? []) {
+    if (count > 0 && expiresAt > now) {
+      const start = lessonDate.format(expiresAt - lessonDuration);
+      const end = lessonDate.format(expiresAt);
+      lines.push(`• Занятий: ${count}, действуют с ${start} до ${end}`);
+    }
+  }
+  if (client.remaining > 0) lines.push(`• Занятий без срока действия: ${client.remaining}`);
+  return lines;
+}
+
 const keepReply = (message) => ({ messages: [message], keep: true });
+
+function addLessons(client, count, expiresAt, now) {
+  client.lessonBatches = (client.lessonBatches ?? []).filter((batch) => batch.expiresAt > now);
+  const batch = client.lessonBatches.find((item) => item.expiresAt === expiresAt);
+  if (batch) {
+    batch.count += count;
+  } else {
+    client.lessonBatches.push({ count, expiresAt });
+    client.lessonBatches.sort((a, b) => a.expiresAt - b.expiresAt);
+  }
+}
 
 function hasAccess(state, userId) {
   return state.ownerId === userId || Boolean(state.trainerIds?.includes(userId));
 }
 
-function ownerClients(state) {
-  return state.clientLists?.[state.ownerId]?.clients ?? [];
+function allClients(state) {
+  return Object.values(state.clientLists).flatMap(({ clients }) => clients ?? []);
 }
 
 function linkedClient(state, userId) {
-  return ownerClients(state).find((client) => client.telegramId === userId);
+  return allClients(state).find((client) => client.telegramId === userId);
 }
 
-function handleClient(state, userId, input, command, argument) {
+function handleClient(state, userId, input, command, argument, now) {
   const payload = argument.trim();
   let client = linkedClient(state, userId);
   if (command === 'start' && payload.startsWith('client_')) {
-    const invited = ownerClients(state).find((item) =>
+    const invited = allClients(state).find((item) =>
       item.telegramInvite?.token === payload && item.telegramInvite.expiresAt > Date.now());
     if (!invited || invited.telegramId || client) {
       return client
@@ -123,7 +224,7 @@ function handleClient(state, userId, input, command, argument) {
     invited.telegramId = userId;
     delete invited.telegramInvite;
     client = invited;
-    return `Абонемент привязан. ${balance(client)}. Напоминания можно включить на панели.`;
+    return ['Абонемент привязан.', ...subscriptionDetails(client, now), 'Напоминания можно включить на панели.'];
   }
   if (!client) return;
   if (input === buttons.help || command === 'help') return clientHelp;
@@ -135,7 +236,7 @@ function handleClient(state, userId, input, command, argument) {
     client.remindersEnabled = false;
     return 'Напоминания выключены.';
   }
-  if (input === buttons.subscription || command === 'balance') return balance(client);
+  if (input === buttons.subscription || command === 'balance') return subscriptionDetails(client, now);
   return 'Нажмите «Мой абонемент», чтобы посмотреть остаток занятий.';
 }
 
@@ -143,7 +244,7 @@ function migrateClientLists(state) {
   if (state.clientLists) return;
   state.clientLists = {};
   if (state.ownerId !== null) {
-    state.clientLists[state.ownerId] = { clients: state.clients, visits: state.visits };
+    state.clientLists[state.ownerId] = { clients: state.clients ?? [], visits: state.visits ?? [] };
   }
   delete state.clients;
   delete state.visits;
@@ -151,7 +252,7 @@ function migrateClientLists(state) {
   if (state.pending && state.pending.chatId !== state.ownerId) state.pending = null;
 }
 
-export function handle(state, message, setupCode, botUsername) {
+export function handle(state, message, setupCode, botUsername, now = Date.now()) {
   if (message?.chat?.type !== 'private' || !message.from || typeof message.text !== 'string') return;
   const input = message.text.trim();
   migrateClientLists(state);
@@ -165,7 +266,7 @@ export function handle(state, message, setupCode, botUsername) {
     return 'Доступ настроен. Выберите действие на панели или введите имя клиента для списания.';
   }
   if (!hasAccess(state, message.from.id)) {
-    const clientReply = handleClient(state, message.from.id, input, command, argument);
+    const clientReply = handleClient(state, message.from.id, input, command, argument, now);
     if (clientReply) return clientReply;
     if (command !== 'start') return;
     const username = message.from.username?.toLowerCase();
@@ -205,7 +306,10 @@ export function handle(state, message, setupCode, botUsername) {
         '', 'Ожидают /start', ...(invited.length ? invited : ['Пока никого'])];
     }
     if (command === 'revoke') {
-      for (const id of state.trainerIds ?? []) delete state.actions?.[id];
+      for (const id of state.trainerIds ?? []) {
+        delete state.actions?.[id];
+        for (const client of state.clientLists[id]?.clients ?? []) delete client.scheduledMessages;
+      }
       state.trainerIds = [];
       state.trainerUsernames = {};
       state.invitedUsernames = [];
@@ -222,15 +326,68 @@ export function handle(state, message, setupCode, botUsername) {
   delete state.action;
   const trainerId = message.from.id;
   const { clients, visits } = state.clientLists[trainerId] ??= { clients: [], visits: [] };
-  const clientAction = input === buttons.clientLink && trainerId === state.ownerId
-    ? 'clientlink'
-    : clientActions.get(input);
+  const pendingAction = state.actions[trainerId];
+  if ((pendingAction?.scheduleKeys || pendingAction?.scheduleKey !== undefined) &&
+      command !== 'menu' && input !== buttons.cancel) {
+    const keys = pendingAction.scheduleKeys ?? [pendingAction.scheduleKey];
+    const recipients = clients.filter((client) => client.telegramId && keys.includes(client.key));
+    if (!recipients.length) {
+      delete state.actions[trainerId];
+      return 'Клиент больше не доступен для отправки.';
+    }
+    if (pendingAction.sendAt === undefined) {
+      if (pendingAction.calendarMonth !== undefined && !pendingAction.selectedDate) {
+        const month = Math.max(pendingAction.calendarMonth, currentScheduleMonth(now));
+        if (input === buttons.previous || input === buttons.next) {
+          pendingAction.calendarMonth = Math.max(currentScheduleMonth(now),
+            shiftScheduleMonth(month, input === buttons.next ? 1 : -1));
+          return calendarPrompt(pendingAction.calendarMonth);
+        }
+        const date = calendarDays(month, now).find((day) => day.slice(0, 2) === input);
+        if (date) {
+          pendingAction.selectedDate = date;
+          return `Выбрано ${date}. Введите время по Москве в формате ЧЧ:ММ, например 19:30.`;
+        }
+      }
+      const sendAt = parseScheduleDate(pendingAction.selectedDate && /^\d{2}:\d{2}$/u.test(input)
+        ? `${pendingAction.selectedDate} ${input}` : input);
+      if (!(sendAt > now)) {
+        return pendingAction.selectedDate
+          ? `Введите будущее время по Москве в формате ЧЧ:ММ или новую дату и время в формате ${scheduleFormat}.`
+          : `Выберите день или введите будущую дату и время по Москве в формате ${scheduleFormat}.`;
+      }
+      pendingAction.sendAt = sendAt;
+      return 'Введите текст сообщения для клиента.';
+    }
+    if (pendingAction.sendAt <= now) {
+      delete pendingAction.sendAt;
+      delete pendingAction.selectedDate;
+      pendingAction.calendarMonth = currentScheduleMonth(now);
+      return `Это время уже прошло. ${calendarPrompt(pendingAction.calendarMonth)}`;
+    }
+    if (!input || input.length > 4096) return 'Введите текст длиной от 1 до 4096 символов.';
+    for (const client of recipients) {
+      client.scheduledMessages ??= [];
+      client.scheduledMessages.push({ sendAt: pendingAction.sendAt, text: input });
+    }
+    delete state.actions[trainerId];
+    return keepReply(`Сообщение запланировано на ${scheduleDate.format(pendingAction.sendAt)} по Москве. Получателей: ${recipients.length}.`);
+  }
+  const clientAction = clientActions.get(input);
   if (clientAction) {
     if (!clients.length) {
       delete state.actions[trainerId];
       return 'Клиентов пока нет. Сначала добавьте клиента.';
     }
+    if (!selectableClients(clients, clientAction).length) {
+      delete state.actions[trainerId];
+      return 'Пока ни один клиент не привязал Telegram. Отправьте клиенту ссылку на абонемент.';
+    }
     state.actions[trainerId] = { select: clientAction, page: 0 };
+    if (clientAction === 'schedule') {
+      state.actions[trainerId].excluded = [];
+      return scheduleSelectionPrompt(selectableClients(clients, clientAction), []);
+    }
     return 'Выберите клиента из списка.';
   }
   if (input === buttons.add) {
@@ -248,21 +405,36 @@ export function handle(state, message, setupCode, botUsername) {
     command = 'compact';
     argument = state.compactChats?.[trainerId] ? 'off' : 'on';
   }
-  const pendingAction = state.actions[trainerId];
   if (pendingAction?.select && !input.startsWith('/')) {
+    const eligible = selectableClients(clients, pendingAction.select);
+    const selectingRecipients = pendingAction.select === 'schedule';
+    const excluded = selectingRecipients ? (pendingAction.excluded ??= []) : null;
+    if (selectingRecipients && input === buttons.scheduleContinue) {
+      const scheduleKeys = eligible.filter((client) => !excluded.includes(client.key)).map((client) => client.key);
+      if (!scheduleKeys.length) return 'Выберите хотя бы одного получателя, нажав на его имя.';
+      const calendarMonth = currentScheduleMonth(now);
+      state.actions[trainerId] = { scheduleKeys, calendarMonth };
+      return `Получателей: ${scheduleKeys.length}. ${calendarPrompt(calendarMonth)}`;
+    }
     if (input === buttons.previous || input === buttons.next) {
-      const lastPage = Math.ceil(clients.length / pageSize) - 1;
+      const lastPage = Math.ceil(eligible.length / pageSize) - 1;
       const direction = input === buttons.next ? 1 : -1;
       pendingAction.page = Math.max(0, Math.min(lastPage, pendingAction.page + direction));
-      return 'Выберите клиента из списка.';
+      return selectingRecipients ? scheduleSelectionPrompt(eligible, excluded) : 'Выберите клиента из списка.';
     }
     const start = pendingAction.page * pageSize;
-    const client = sortClients(clients).slice(start, start + pageSize)
-      .find((item) => clientButton(item) === input);
+    const client = sortClients(eligible).slice(start, start + pageSize)
+      .find((item) => (selectingRecipients ? scheduleClientButton(item, excluded) : clientButton(item)) === input);
     if (!client) return 'Нажмите на имя клиента в списке или выберите «Отмена».';
+    if (selectingRecipients) {
+      const index = excluded.indexOf(client.key);
+      if (index === -1) excluded.push(client.key);
+      else excluded.splice(index, 1);
+      return scheduleSelectionPrompt(eligible, excluded);
+    }
     if (pendingAction.select === 'topup') {
       state.actions[trainerId] = { topupKey: client.key };
-      return `${balance(client)}. Введите число занятий для пополнения.`;
+      return `${balance(client, now)}. Введите число занятий для пополнения.`;
     }
     command = pendingAction.select;
     argument = client.name;
@@ -285,7 +457,7 @@ export function handle(state, message, setupCode, botUsername) {
     const index = clients.findIndex((client) => client.key === pendingAction.deleteKey);
     if (index === -1) return 'Клиент уже удалён.';
     const [client] = clients.splice(index, 1);
-    state.clientLists[trainerId].visits = visits.filter((key) => key !== client.key);
+    state.clientLists[trainerId].visits = visits.filter((visit) => visitKey(visit) !== client.key);
     return keepReply(`Клиент удалён: ${client.name}.`);
   }
   if (pendingAction?.deleteKey !== undefined && !input.startsWith('/') && command === undefined) {
@@ -314,7 +486,6 @@ export function handle(state, message, setupCode, botUsername) {
     case 'help':
       return help;
     case 'clientlink': {
-      if (trainerId !== state.ownerId) return 'Ссылки для клиентов создаёт владелец бота.';
       const client = clients.find((item) => item.key === nameKey(argument));
       if (!client) return 'Клиент не найден. Выберите его через кнопку «Ссылка для клиента».';
       if (client.telegramId) return 'Этот абонемент уже привязан к Telegram.';
@@ -331,7 +502,7 @@ export function handle(state, message, setupCode, botUsername) {
     }
     case 'list':
       return clients.length
-        ? sortClients(clients).map(balance)
+        ? sortClients(clients).flatMap((client) => subscriptionDetails(client, now))
         : 'Клиентов пока нет. Добавьте первого командой /add Иван Петров 10.';
     case 'add':
     case 'topup': {
@@ -345,26 +516,35 @@ export function handle(state, message, setupCode, botUsername) {
       const client = clients.find((item) => item.key === nameKey(name));
       if (command === 'add') {
         if (client) return 'Такой клиент уже есть. Выберите «Пополнить» или используйте /topup.';
-        const newClient = { key: nameKey(name), name, remaining: count };
+        const newClient = { key: nameKey(name), name, remaining: 0 };
+        addLessons(newClient, count, now + lessonDuration, now);
         clients.push(newClient);
-        return keepReply('Клиент добавлен. ' + balance(newClient));
+        return keepReply('Клиент добавлен. ' + balance(newClient, now));
       }
       if (!client) {
         if (activeAction) state.actions[trainerId] = activeAction;
         return 'Клиент не найден. Проверьте имя и попробуйте ещё раз.';
       }
-      if (!Number.isSafeInteger(client.remaining + count + visits.filter((key) => key === client.key).length)) {
+      const restorable = visits.filter((visit) =>
+        visitKey(visit) === client.key && (visit.expiresAt === undefined || visit.expiresAt > now)).length;
+      if (!Number.isSafeInteger(availableLessons(client, now) + count + restorable)) {
         return 'Слишком большое число занятий.';
       }
-      client.remaining += count;
-      return keepReply('Абонемент пополнен. ' + balance(client));
+      addLessons(client, count, now + lessonDuration, now);
+      return keepReply('Абонемент пополнен. ' + balance(client, now));
     }
     case 'undo': {
-      const key = visits.pop();
-      if (key === undefined) return 'Списаний для отмены нет.';
-      const client = clients.find((item) => item.key === key);
-      client.remaining += 1;
-      return keepReply('Списание отменено. ' + balance(client));
+      const visit = visits.pop();
+      if (visit === undefined) return 'Списаний для отмены нет.';
+      const client = clients.find((item) => item.key === visitKey(visit));
+      if (visit.expiresAt === undefined) {
+        client.remaining += 1;
+      } else if (visit.expiresAt > now) {
+        addLessons(client, 1, visit.expiresAt, now);
+      } else {
+        return keepReply('Списание отменено. Срок занятия истёк, поэтому остаток не изменился.');
+      }
+      return keepReply('Списание отменено. ' + balance(client, now));
     }
     case 'balance':
     case 'deduct':
@@ -383,13 +563,19 @@ export function handle(state, message, setupCode, botUsername) {
       }
       if (command === 'delete') {
         state.actions[trainerId] = { deleteKey: key };
-        return `${balance(client)}. Удалить клиента и историю его списаний?`;
+        return `${balance(client, now)}. Удалить клиента и историю его списаний?`;
       }
-      if (command === 'balance') return balance(client);
-      if (client.remaining === 0) return `${client.name} — занятия закончились. Для пополнения используйте /topup.`;
-      client.remaining -= 1;
-      visits.push(client.key);
-      return keepReply('Списано 1 занятие. ' + balance(client));
+      if (command === 'balance') return subscriptionDetails(client, now);
+      if (availableLessons(client, now) === 0) return `${client.name} — занятия закончились. Для пополнения используйте /topup.`;
+      const batch = client.lessonBatches?.find((item) => item.expiresAt > now && item.count > 0);
+      if (batch) {
+        batch.count -= 1;
+        visits.push({ clientKey: client.key, expiresAt: batch.expiresAt });
+      } else {
+        client.remaining -= 1;
+        visits.push(client.key);
+      }
+      return keepReply('Списано 1 занятие. ' + balance(client, now));
     }
     default:
       return help;
@@ -411,14 +597,16 @@ function replyChunks(reply) {
   return chunks;
 }
 
-function clientKeyboard(clients, page) {
+function clientKeyboard(clients, page, excluded) {
   const sorted = sortClients(clients);
   const start = page * pageSize;
-  const rows = sorted.slice(start, start + pageSize).map((client) => [clientButton(client)]);
+  const rows = sorted.slice(start, start + pageSize).map((client) =>
+    [excluded ? scheduleClientButton(client, excluded) : clientButton(client)]);
   const navigation = [];
   if (page > 0) navigation.push(buttons.previous);
   if (start + pageSize < sorted.length) navigation.push(buttons.next);
   if (navigation.length) rows.push(navigation);
+  if (excluded) rows.push([buttons.scheduleContinue]);
   rows.push([buttons.cancel]);
   return new Keyboard(rows).resized().persistent();
 }
@@ -474,6 +662,9 @@ async function main() {
       removeMessages: state.compactChats?.[ctx.from.id]?.messageIds ?? [],
       sentMessages: [],
       clientPage: action?.select ? action.page : undefined,
+      clientSelection: action?.select,
+      excludedRecipients: action?.select === 'schedule' ? action.excluded ?? [] : undefined,
+      calendarMonth: action?.sendAt === undefined && !action?.selectedDate ? action?.calendarMonth : undefined,
       keyboard: hasAccess(next, ctx.from.id)
         ? (action?.deleteKey !== undefined ? 'delete' : action ? 'cancel' : 'panel')
         : linkedClient(next, ctx.from.id) ? 'subscription' : null,
@@ -509,12 +700,15 @@ async function main() {
           const sent = await bot.api.sendMessage(state.pending.chatId, message, {
             reply_markup: inviteUrl
               ? new InlineKeyboard().url('Открыть мой абонемент', inviteUrl)
+              : pending.calendarMonth !== undefined
+              ? calendarKeyboard(pending.calendarMonth, Date.now())
               : clientPage === undefined
               ? {
                   cancel: cancelKeyboard, delete: deleteKeyboard, subscription: subscriptionKeyboard,
-                  panel: state.pending.chatId === state.ownerId ? ownerPanel : panel,
+                  panel,
                 }[keyboard]
-              : clientKeyboard(state.clientLists[state.pending.chatId].clients, clientPage),
+              : clientKeyboard(selectableClients(state.clientLists[pending.chatId].clients,
+                  pending.clientSelection), clientPage, pending.excludedRecipients),
           });
           sentId = sent.message_id;
         } catch (error) {
@@ -531,8 +725,30 @@ async function main() {
         });
         continue;
       }
-      const day = reminderDay(Date.now());
-      const recipient = day && ownerClients(state).find((client) =>
+      const now = Date.now();
+      let nextSendAt = Infinity;
+      for (const client of allClients(state)) {
+        for (const message of client.scheduledMessages ?? []) {
+          if (message.sendAt < nextSendAt) nextSendAt = message.sendAt;
+        }
+      }
+      if (nextSendAt <= now) {
+        const next = structuredClone(state);
+        const client = allClients(next).find((item) =>
+          item.scheduledMessages?.some((message) => message.sendAt === nextSendAt));
+        const index = client.scheduledMessages.findIndex((message) => message.sendAt === nextSendAt);
+        const [message] = client.scheduledMessages.splice(index, 1);
+        try {
+          await bot.api.sendMessage(client.telegramId, message.text);
+        } catch (error) {
+          if (!(error instanceof GrammyError) || ![400, 403].includes(error.error_code)) throw error;
+          console.error(error.message);
+        }
+        await save(next);
+        continue;
+      }
+      const day = reminderDay(now);
+      const recipient = day && allClients(state).find((client) =>
         client.telegramId && client.remindersEnabled && client.lastReminderDay !== day);
       if (recipient) {
         try {
@@ -549,7 +765,7 @@ async function main() {
       const updates = await bot.api.getUpdates({
         // After a week without updates, Telegram may pick a new random update ID.
         offset: lastUpdate && Date.now() - lastUpdate.time < 6 * 86_400_000 ? lastUpdate.id + 1 : 0,
-        timeout: recipient ? 0 : 25,
+        timeout: recipient ? 0 : Math.min(25, Math.max(1, Math.ceil((nextSendAt - Date.now()) / 1000))),
         allowed_updates: ['message'],
       });
       for (const update of updates) {
